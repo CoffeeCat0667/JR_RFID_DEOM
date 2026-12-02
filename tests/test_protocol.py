@@ -159,6 +159,14 @@ class WriteProtocolTest(unittest.TestCase):
             bytes.fromhex(NEW_EPC),
         )
         self.assertEqual(
+            protocol.prepare_epc_write("E2003412AABBCCDDEEFF0011"),
+            bytes.fromhex(NEW_EPC),
+        )
+        self.assertEqual(
+            protocol.prepare_epc_write("e2003412aabbccdd"),
+            bytes.fromhex("E2003412AABBCCDD"),
+        )
+        self.assertEqual(
             protocol.prepare_epc_write("E2 00 34 12"), bytes.fromhex("E2003412")
         )
         self.assertEqual(len(protocol.prepare_epc_write("00 " * 30)), 30)

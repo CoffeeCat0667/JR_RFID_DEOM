@@ -19,6 +19,7 @@ HANDSHAKE_RETRIES = 3
 POLL_TIMEOUT = 0.25
 SERIAL_TIMEOUT = 0.02
 COMMAND_TIMEOUT = 1.0
+WRITE_COMMAND_TIMEOUT = 0.5
 TID_COMMAND_TIMEOUT = 0.3
 TID_RETRY_INTERVAL = 3.0
 
@@ -62,6 +63,7 @@ class Reader(threading.Thread):
         self.writing = False
 
         self._stop_event = threading.Event()
+        self._write_mode = threading.Event()
         self._parser = protocol.FrameParser()
         self._serial: serial.Serial | None = None
         self._last_log: dict[str, float] = {}
@@ -75,6 +77,13 @@ class Reader(threading.Thread):
 
     def stop(self) -> None:
         self._stop_event.set()
+
+    def set_write_mode(self, enabled: bool) -> None:
+        """写入期间暂停轮询与 TID 读取，避免命令互相等待。"""
+        if enabled:
+            self._write_mode.set()
+        else:
+            self._write_mode.clear()
 
     def submit_epc_write(self, epc: str, data: bytes) -> bool:
         if self._stop_event.is_set() or not self.version:
@@ -161,9 +170,21 @@ class Reader(threading.Thread):
                     self._run_write_job(*job)
                     next_poll = time.monotonic() + POLL_INTERVAL
                     continue
+                if self._write_mode.is_set():
+                    time.sleep(0.01)
+                    continue
 
             now = time.monotonic()
+            if self._write_mode.is_set():
+                if outstanding is not None and now - outstanding > POLL_TIMEOUT:
+                    self.timeouts += 1
+                    outstanding = None
+                    self._log_throttled("poll-timeout", "轮询响应超时，继续下一轮")
+                time.sleep(0.01)
+                continue
+
             if now < next_poll:
+                time.sleep(0.005)
                 continue
             if outstanding is not None and now - outstanding > POLL_TIMEOUT:
                 self.timeouts += 1
@@ -266,6 +287,16 @@ class Reader(threading.Thread):
 
     def _run_write_job(self, epc: str, data: bytes) -> None:
         self._emit(self.on_write_state, True)
+        started = time.monotonic()
+        phase = started
+        timings: list[tuple[str, int]] = []
+
+        def mark(name: str) -> None:
+            nonlocal phase
+            now = time.monotonic()
+            timings.append((name, int((now - phase) * 1000)))
+            phase = now
+
         expected = data.hex().upper()
         readbacks: list[str] = []
         read_epc: str | None = None
@@ -273,15 +304,19 @@ class Reader(threading.Thread):
         message = "写入失败"
         try:
             select_ok, message = self._select_mask(epc)
+            mark("Select旧")
             if select_ok:
                 write_ok, message = self._write_epc(data)
+                mark("写")
                 if write_ok:
                     # EPC 已被改写，必须用新 EPC 重新 Select 才能回读
                     select_new_ok, select_message = self._select_mask(expected)
+                    mark("Select新")
                     if not select_new_ok:
                         message = f"写入已返回成功，但无法用新 EPC 选中标签（{select_message}）"
                     else:
                         read_ok, actual, read_epc, message = self._read_epc(len(data) // 2)
+                        mark("回读")
                         if read_ok:
                             readbacks.append(actual.hex().upper())
                             if read_epc == expected and actual == data:
@@ -303,6 +338,13 @@ class Reader(threading.Thread):
                     tid = self._tid_cache.pop(epc, None)
                     if tid:
                         self._tid_cache[expected] = tid
+            elapsed = time.monotonic() - started
+            if elapsed >= 1.0:
+                detail = "，".join(f"{name} {ms}ms" for name, ms in timings)
+                suffix = f"；{detail}" if detail else ""
+                self._log(
+                    f"写入耗时 {elapsed:.2f}s：{epc} → {expected}（{message}{suffix}）"
+                )
             self._emit(self.on_write_state, False)
             self._emit(
                 self.on_write_result,
@@ -320,7 +362,9 @@ class Reader(threading.Thread):
 
     def _select_mask(self, epc: str) -> tuple[bool, str]:
         frame = self._command(
-            protocol.build_select_params(bytes.fromhex(epc)), protocol.CMD_SELECT_PARAMS
+            protocol.build_select_params(bytes.fromhex(epc)),
+            protocol.CMD_SELECT_PARAMS,
+            WRITE_COMMAND_TIMEOUT,
         )
         if frame is None:
             return False, "设置 Select 参数超时"
@@ -331,7 +375,9 @@ class Reader(threading.Thread):
         return True, ""
 
     def _write_epc(self, epc: bytes) -> tuple[bool, str]:
-        frame = self._command(protocol.build_write_epc(epc), protocol.CMD_WRITE)
+        frame = self._command(
+            protocol.build_write_epc(epc), protocol.CMD_WRITE, WRITE_COMMAND_TIMEOUT
+        )
         if frame is None:
             return False, "写标签超时"
         if frame.command == protocol.CMD_ERROR:
@@ -341,7 +387,9 @@ class Reader(threading.Thread):
         return True, ""
 
     def _read_epc(self, words: int) -> tuple[bool, bytes, str | None, str]:
-        frame = self._command(protocol.build_read_epc(words), protocol.CMD_READ)
+        frame = self._command(
+            protocol.build_read_epc(words), protocol.CMD_READ, WRITE_COMMAND_TIMEOUT
+        )
         if frame is None:
             return False, b"", None, "回读超时"
         if frame.command == protocol.CMD_ERROR:

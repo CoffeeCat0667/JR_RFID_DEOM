@@ -267,12 +267,19 @@ def parse_hex_text(text: str) -> bytes:
 
 
 def prepare_epc_write(text: str) -> bytes:
-    """校验要写入 EPC 区的 EPC：2~30 字节且按 word 对齐。"""
-    data = parse_hex_text(text)
-    if len(data) > MAX_WRITE_EPC_LEN:
-        raise ValueError("EPC 长度必须为 2~30 字节")
+    """校验要写入 EPC 区的 EPC：连续 HEX，2~30 字节且按 word 对齐。"""
+    compact = "".join(text.split())
+    if not compact:
+        raise ValueError("请输入 EPC 数据")
+    if any(ch not in "0123456789abcdefABCDEF" for ch in compact):
+        raise ValueError("EPC 只能包含十六进制字符 0-9 A-F")
+    if len(compact) % 2:
+        raise ValueError("EPC 必须是偶数个十六进制字符")
+    data = bytes.fromhex(compact)
+    if len(data) < 2 or len(data) > MAX_WRITE_EPC_LEN:
+        raise ValueError("EPC 长度必须为 2~30 字节（4~60 个十六进制字符）")
     if len(data) % 2:
-        raise ValueError("EPC 必须按 word（2 字节）对齐")
+        raise ValueError("EPC 必须是偶数个字节（按 word 对齐）")
     return data
 
 

@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import serial.tools.list_ports
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QComboBox,
@@ -41,7 +41,7 @@ DEFAULT_BAUD = 115200
 MAX_TAG_ROWS = 50
 MAX_LOG_LINES = 2000
 STATS_INTERVAL_MS = 500
-BATCH_RETRY_INTERVAL = 1.0
+BATCH_RETRY_INTERVAL = 0.5
 
 
 class Bridge(QObject):
@@ -79,6 +79,8 @@ class MainWindow(QMainWindow):
         self._batch_untouched_cards = 0
         self._batch_cancel_requested = False
         self._batch_attempts: dict[int, int] = {}
+        self._tag_window_count_value = -1
+        self._batch_count_value = -1
 
         self._bridge = Bridge(self)
         self._bridge.tag.connect(self._on_tag)
@@ -206,26 +208,24 @@ class MainWindow(QMainWindow):
         root = QWidget()
         layout = QVBoxLayout(root)
 
-        tip = QLabel("需先在“采集”页开始采集。选中标签后输入新的 EPC（2~30 字节 HEX），写入标签 EPC 区，写入成功后标签 EPC 会被替换。")
+        tip = QLabel(
+            "需先在“采集”页开始采集。识别到的标签在独立窗口显示；"
+            "选中标签后输入新的 EPC（连续 HEX），写入标签 EPC 区。"
+        )
         tip.setWordWrap(True)
         layout.addWidget(tip)
 
-        tags = QGroupBox("识别到的标签（唯一）")
-        tags_layout = QVBoxLayout(tags)
-        self.unique_table = QTableWidget(0, 4)
-        self.unique_table.setHorizontalHeaderLabels(["EPC", "TID", "RSSI", "最后识别"])
-        self.unique_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.unique_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.unique_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.unique_table.verticalHeader().setVisible(False)
-        header = self.unique_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.unique_table.itemSelectionChanged.connect(self._update_write_button)
-        tags_layout.addWidget(self.unique_table)
-        layout.addWidget(tags, 1)
+        self._create_tag_window()
+        tag_row = QHBoxLayout()
+        self.tag_window_btn = QPushButton("打开识别到的标签窗口")
+        self.tag_window_btn.clicked.connect(self._show_tag_window)
+        tag_row.addWidget(self.tag_window_btn)
+        self.tag_window_hint = QLabel(
+            "窗口内显示 EPC / TID / RSSI / 最后识别，选中一行后在主窗口写入。"
+        )
+        self.tag_window_hint.setWordWrap(True)
+        tag_row.addWidget(self.tag_window_hint, 1)
+        layout.addLayout(tag_row)
 
         self.write_selection_label = QLabel("未选择标签")
         self.write_selection_label.setWordWrap(True)
@@ -233,14 +233,14 @@ class MainWindow(QMainWindow):
 
         form = QFormLayout()
         self.write_epc_edit = QLineEdit()
-        self.write_epc_edit.setPlaceholderText("E2 00 34 12 AA BB CC DD")
+        self.write_epc_edit.setPlaceholderText("E2003412AABBCCDD")
         self.write_epc_edit.textChanged.connect(self._update_write_button)
         form.addRow("新 EPC", self.write_epc_edit)
         layout.addLayout(form)
 
         hints = QLabel(
             "写入标签 EPC 区（MemBank=0x01，从 word1 写入 PC + 新 EPC），标签 EPC 会被替换。\n"
-            "每个字节两位十六进制、空格分隔，长度 2~30 字节且为偶数。\n"
+            "输入连续十六进制，不要空格，例如 E2003412AABBCCDD；长度 4~60 个字符（2~30 字节）且为偶数。\n"
             "PC 按新 EPC 长度自动计算，CRC 由标签自动更新。\n"
             "EPC 区容量不足或长度超过标签支持范围返回 0xB3，已锁定返回 0xB4。\n"
             "Access Password 固定 00000000（不发送 Access 指令）。"
@@ -300,6 +300,39 @@ class MainWindow(QMainWindow):
         self._update_write_button()
         self._update_batch_controls()
         return root
+
+    def _create_tag_window(self) -> None:
+        self._tag_window = QWidget(self, Qt.Window)
+        self._tag_window.setWindowTitle("识别到的标签（唯一）")
+        self._tag_window.resize(900, 520)
+        tag_layout = QVBoxLayout(self._tag_window)
+
+        hint = QLabel("采集过程中识别到的唯一标签；选中一行后回到主窗口点击“写入”。")
+        hint.setWordWrap(True)
+        tag_layout.addWidget(hint)
+
+        self.unique_table = QTableWidget(0, 4)
+        self.unique_table.setHorizontalHeaderLabels(["EPC", "TID", "RSSI", "最后识别"])
+        self.unique_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.unique_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.unique_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.unique_table.verticalHeader().setVisible(False)
+        header = self.unique_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.unique_table.itemSelectionChanged.connect(self._update_write_button)
+        tag_layout.addWidget(self.unique_table, 1)
+
+        self.tag_window_count = QLabel("共 0 张")
+        tag_layout.addWidget(self.tag_window_count)
+        self._tag_window.hide()
+
+    def _show_tag_window(self) -> None:
+        self._tag_window.show()
+        self._tag_window.raise_()
+        self._tag_window.activateWindow()
 
     def _apply_config(self) -> None:
         url = self._config.get("url", "")
@@ -521,7 +554,8 @@ class MainWindow(QMainWindow):
                 ok = False
             else:
                 self.write_hint.setText(
-                    f"输入合法：{len(data)} 字节，写入后 EPC 将变为 {data.hex().upper()}"
+                    f"输入合法：{len(data)} 字节（{len(data) * 2} 个连续 HEX 字符），"
+                    f"写入后 EPC 将变为 {data.hex().upper()}"
                 )
                 ok = True
         self.write_btn.setEnabled(
@@ -545,7 +579,10 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             self.write_result.setPlainText(f"输入无效：{exc}")
             return
-        if not self._reader.submit_epc_write(epc, data):
+        self._reader.set_write_mode(True)
+        if self._reader is None or not self._reader.submit_epc_write(epc, data):
+            if self._reader is not None:
+                self._reader.set_write_mode(False)
             self.write_result.setPlainText("写入任务未提交：当前已有写入任务或采集未就绪")
             return
         self._write_busy = True
@@ -566,6 +603,8 @@ class MainWindow(QMainWindow):
         if self._batch_active:
             self._handle_batch_result(result)
             return
+        if self._reader is not None:
+            self._reader.set_write_mode(False)
         self._write_busy = False
         lines = [
             f"结果：{'成功' if result['ok'] else '失败'}",
@@ -637,7 +676,14 @@ class MainWindow(QMainWindow):
             return
         count = self.unique_table.rowCount()
         ready = self._reader is not None and bool(self._reader.version)
-        self.batch_count_label.setText(f"当前识别到 {count} 张卡（按表格顺序对应数据）")
+        if count != self._batch_count_value:
+            self._batch_count_value = count
+            self.batch_count_label.setText(
+                f"当前识别到 {count} 张卡（按表格顺序对应数据）"
+            )
+            if hasattr(self, "tag_window_count"):
+                self.tag_window_count.setText(f"共 {count} 张")
+                self._tag_window.setWindowTitle(f"识别到的标签（唯一） - {count} 张")
         if self._batch_active:
             self.batch_import_btn.setEnabled(False)
             self.batch_start_btn.setEnabled(not self._batch_cancel_requested)
@@ -694,6 +740,8 @@ class MainWindow(QMainWindow):
         self._append_log(f"开始批量写入：{total} 张卡")
         self._update_batch_controls()
         self._update_write_button()
+        if self._reader is not None:
+            self._reader.set_write_mode(True)
         self._submit_next_batch()
 
     def _submit_next_batch(self) -> None:
@@ -729,7 +777,7 @@ class MainWindow(QMainWindow):
             return
         self.batch_progress.setText(
             f"{seq}/{self._batch_total} 第 {self._batch_attempts.get(seq, 1)} 次失败，"
-            f"{BATCH_RETRY_INTERVAL:.0f} 秒后重试：{message}"
+            f"{BATCH_RETRY_INTERVAL:.1f} 秒后重试：{message}"
         )
         self._update_batch_controls()
         QTimer.singleShot(
@@ -875,6 +923,8 @@ class MainWindow(QMainWindow):
         self._batch_cancel_requested = False
         self._batch_attempts = {}
         self._write_busy = False
+        if self._reader is not None:
+            self._reader.set_write_mode(False)
         self.batch_file_label.setText("未导入 JSON")
         self.unique_table.setEnabled(self._running)
         self.write_epc_edit.setEnabled(self._running)
@@ -929,6 +979,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt 命名)
         self._stop()
+        if getattr(self, "_tag_window", None) is not None:
+            self._tag_window.close()
         self._config.update(
             {
                 "port": self.port_combo.currentData() or "",

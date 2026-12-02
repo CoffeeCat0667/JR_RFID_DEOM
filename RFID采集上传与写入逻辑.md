@@ -32,7 +32,7 @@
 - **采集**：每 100ms 发送一次单次轮询命令，解析标签通知帧，得到 EPC（大写十六进制）与 RSSI；首次识别到新 EPC 时额外读取 TID 并在界面显示。
 - **聚合**：标签进入线程安全缓冲区，按 EPC 去重；连续 2 秒没有“新的唯一 EPC”后整批取出。
 - **上报**：整批以 JSON 字符串数组 POST 到 MES 地址，带 `X-Device-Id`；只有 HTTP 2xx 且响应 `{"ok": true}` 视为成功。TID 不上报。
-- **写入**：在“写入”页选中已识别的标签，输入 2~30 字节偶数长度的 HEX 作为**新 EPC**，写入标签 EPC 区；PC 按新长度自动计算，CRC 由标签自动更新；写后用新 EPC 重新 Select 并回读校验。
+- **写入**：在“写入”页选中已识别的标签，输入连续 HEX（如 `E2003412AABBCCDD`）作为**新 EPC**，写入标签 EPC 区；PC 按新长度自动计算，CRC 由标签自动更新；写后用新 EPC 重新 Select 并回读校验。
 
 ### 1.1 三线程模型
 
@@ -827,40 +827,34 @@ else:
 | CRC | 标签自动更新，不发送写 CRC |
 | Access Password | 固定 `00000000`，按手册不额外发送 Access 指令 |
 | 并发 | 同一时刻只允许一个写入任务；写入期间按钮与标签表禁用 |
-| 轮询 | 写入 + 回读期间暂停 100ms 轮询 |
+| 轮询 | 写入 + 回读期间暂停 100ms 轮询与 TID 读取 |
 | 回读 | 写后用**新 EPC** 重新 Select，再读 EPC 区 `SA=2` |
 | 回读不一致 / 超时 | 直接失败，**不自动重写**（旧 EPC 可能已不存在） |
 | 写错误 | 直接失败，不重试 |
-| 成功后界面 | 写入页表格中该行 EPC 替换为新值；该行 TID 列保持不变（TID 是芯片唯一标识，不随 EPC 改变） |
+| 命令超时 | Select / 写 / 回读均 0.5 秒（`WRITE_COMMAND_TIMEOUT`） |
+| 成功后界面 | 独立标签窗口中该行 EPC 替换为新值；该行 TID 列保持不变（TID 是芯片唯一标识，不随 EPC 改变） |
 
 ### 6.2 数据校验（`prepare_epc_write`）
 
 ```python
-def parse_hex_text(text: str) -> bytes:
-    tokens = text.split()
-    if not tokens:
-        raise ValueError("请输入要写入的 HEX 数据")
-    data = bytearray()
-    for token in tokens:
-        if len(token) != 2 or any(ch not in "0123456789abcdefABCDEF" for ch in token):
-            raise ValueError("每个字节必须是两位十六进制，例如 12 34 AB")
-        data.append(int(token, 16))
-    if len(data) < 2 or len(data) > 64:
-        raise ValueError("写入数据必须为 2~64 字节")
-    return bytes(data)
-
-
 def prepare_epc_write(text: str) -> bytes:
-    """校验要写入 EPC 区的 EPC：2~30 字节且按 word 对齐。"""
-    data = parse_hex_text(text)
-    if len(data) > MAX_WRITE_EPC_LEN:
-        raise ValueError("EPC 长度必须为 2~30 字节")
+    """校验要写入 EPC 区的 EPC：连续 HEX，2~30 字节且按 word 对齐。"""
+    compact = "".join(text.split())
+    if not compact:
+        raise ValueError("请输入 EPC 数据")
+    if any(ch not in "0123456789abcdefABCDEF" for ch in compact):
+        raise ValueError("EPC 只能包含十六进制字符 0-9 A-F")
+    if len(compact) % 2:
+        raise ValueError("EPC 必须是偶数个十六进制字符")
+    data = bytes.fromhex(compact)
+    if len(data) < 2 or len(data) > MAX_WRITE_EPC_LEN:
+        raise ValueError("EPC 长度必须为 2~30 字节（4~60 个十六进制字符）")
     if len(data) % 2:
-        raise ValueError("EPC 必须按 word（2 字节）对齐")
+        raise ValueError("EPC 必须是偶数个字节（按 word 对齐）")
     return data
 ```
 
-界面在输入变化时实时校验，不合法直接禁用“写入”按钮，不发送任何串口指令。
+界面输入连续 HEX（如 `E2003412AABBCCDD`），不要求空格；粘贴带空格的 HEX 会自动去除空格。输入变化时实时校验，不合法直接禁用“写入”按钮，不发送任何串口指令。
 
 ### 6.3 写入任务提交与互斥
 
@@ -1022,13 +1016,21 @@ BB 00 49 00 17 00 00 00 00 01 00 01 00 07 30 00 E2 00 34 12 AA BB CC DD EE FF 00
 
 ```python
 COMMAND_TIMEOUT = 1.0
+WRITE_COMMAND_TIMEOUT = 0.5
+TID_COMMAND_TIMEOUT = 0.3
 
-def _command(self, frame: bytes, command: int) -> protocol.Frame | None:
+def _command(
+    self, frame: bytes, command: int, timeout: float | None = None
+) -> protocol.Frame | None:
     self._write(frame)
-    return self._wait_response(command)
+    return self._wait_response(command, timeout)
 
-def _wait_response(self, command: int) -> protocol.Frame | None:
-    deadline = time.monotonic() + COMMAND_TIMEOUT
+def _wait_response(
+    self, command: int, timeout: float | None = None
+) -> protocol.Frame | None:
+    if timeout is None:
+        timeout = COMMAND_TIMEOUT
+    deadline = time.monotonic() + timeout
     while not self._stop_event.is_set() and time.monotonic() < deadline:
         for frame in self._read_frames():
             if frame.frame_type != protocol.TYPE_RESPONSE:
@@ -1040,7 +1042,9 @@ def _wait_response(self, command: int) -> protocol.Frame | None:
 
 要点：
 
-- 每条命令独立等待 1.0 秒；超时返回 `None`。
+- 写入相关命令（Select / 0x49 写 / 0x39 回读）使用 **0.5 秒**超时；TID 读取 0.3 秒；其它命令 1.0 秒。
+- 写入开始时 UI 调用 `Reader.set_write_mode(True)`，轮询与 TID 读取暂停；写完/取消后恢复。这样批量写卡时不会在两张卡之间插入一条轮询或 TID 命令。
+- 单次写入总耗时 ≥1 秒时记录 `写入耗时 …` 日志，便于定位慢卡。
 - 等待期间收到的**通知帧会被忽略**（写入期间本身也不关注采集）。
 - `0xFF` 错误响应也会立即返回，由调用方解析错误码。
 
@@ -1066,7 +1070,7 @@ def _wait_response(self, command: int) -> protocol.Frame | None:
 
 ### 6.9 写入成功后的界面与数据
 
-- 写入页表格中该行 EPC 原地替换为新值；当前选择同步更新；TID 列保持不变。
+- 独立标签窗口中该行 EPC 原地替换为新值；当前选择同步更新；TID 列保持不变。
 - 写入成功后 TID 缓存从旧 EPC 移到新 EPC，后续不会为新 EPC 重复读 TID。
 - 采集页“最近标签”与缓冲区中已存在的旧 EPC 不做历史回改；轮询到新 EPC 后会作为新标签出现。
 - 如果旧 EPC 已经上报过，MES 侧会先后看到旧 EPC 与新 EPC，需要业务侧自行处理。
@@ -1076,7 +1080,7 @@ def _wait_response(self, command: int) -> protocol.Frame | None:
 写入页在单张写入下方新增“批量写入”区域：
 
 - **当前识别到 N 张卡**：取唯一标签表行数，随采集实时更新。
-- **导入 JSON…**：读取字符串数组，每个元素是新 EPC；支持紧凑 HEX 或空格分隔。
+- **导入 JSON…**：读取字符串数组，每个元素是新 EPC；支持连续 HEX（空格会被去除）。
 - **开始批量写入**：按表格顺序，把第 i 条数据写入第 i 行标签。
 
 ```python
@@ -1128,7 +1132,7 @@ def _on_write_result(self, result: dict) -> None:
     ...
 ```
 
-`_handle_batch_result` 记录逐条结果：成功则替换表格 EPC 并提交下一张；失败则**每 1 秒重试同一张**，直到成功或用户终止；全部结束后 `_finish_batch` 输出：
+`_handle_batch_result` 记录逐条结果：成功则替换表格 EPC 并提交下一张；失败则**每 0.5 秒重试同一张**，直到成功或用户终止；全部结束后 `_finish_batch` 输出：
 
 ```text
 批量写入完成：成功 X，取消 Y，未写入 Z
@@ -1148,7 +1152,7 @@ def _retry_batch_after_delay(self, seq: int, message: str) -> None:
         return
     self.batch_progress.setText(
         f"{seq}/{self._batch_total} 第 {self._batch_attempts.get(seq, 1)} 次失败，"
-        f"{BATCH_RETRY_INTERVAL:.0f} 秒后重试：{message}"
+        f"{BATCH_RETRY_INTERVAL:.1f} 秒后重试：{message}"
     )
     QTimer.singleShot(int(BATCH_RETRY_INTERVAL * 1000), self._retry_current_batch)
 ```
@@ -1158,6 +1162,7 @@ def _retry_batch_after_delay(self, seq: int, message: str) -> None:
 - 批量期间“开始批量写入”按钮变为 **“停止批量写入”**；点击后等待当前卡写完即停止，剩余卡不写。
 - 停止采集（“停止”按钮）也会终止批量写入。
 - 当前卡记为“已取消（尝试 N 次）”，队列中剩余卡计入“未写入”。
+- 批量开始时调用 `Reader.set_write_mode(True)`，暂停轮询与 TID 读取；结束/取消后恢复，避免两张卡之间插入无关命令。
 
 规则：
 
@@ -1165,7 +1170,7 @@ def _retry_batch_after_delay(self, seq: int, message: str) -> None:
 |---|---|
 | 对应关系 | 第 i 条数据 → 表格第 i 行（首次识别顺序） |
 | 数量不一致 | 按 `min(卡数, 数据条数)` 写入，差异写入报告 |
-| 单张失败 | 同一张卡每 1 秒自动重试，不跳到下一张 |
+| 单张失败 | 同一张卡每 0.5 秒自动重试，不跳到下一张 |
 | 用户终止 | 当前卡完成后停止；剩余卡不写，报告注明取消/未写入 |
 | 批次快照 | 开始时固定卡列表；期间新标签不参与本次 |
 | 成功后 | 表格行 EPC 替换为新值，TID 列不变 |
@@ -1284,9 +1289,26 @@ def _stop(self) -> None:
 ### 7.4 标签表与唯一标签表
 
 - 采集页“最近标签”：`EPC / TID / RSSI / 时间`，每次读到标签插入首行，最多保留 `MAX_TAG_ROWS = 50` 行。
-- 写入页“识别到的标签（唯一）”：`EPC / TID / RSSI / 最后识别`，按 EPC 原地更新 RSSI 与最后识别时间，不在重复时新增行。
-- 写入页选择某行后，“当前选择”显示 EPC，输入合法才启用“写入”按钮。
+- 写入页不再内嵌唯一标签表；点击“打开识别到的标签窗口”打开独立窗口，窗口内为 `EPC / TID / RSSI / 最后识别`，底部显示总卡数。
+- 独立窗口按 EPC 原地更新 RSSI 与最后识别时间，不在重复时新增行；窗口可自由调整大小。
+- 在独立窗口选择某行后，主窗口“当前选择”显示 EPC，输入合法才启用“写入”按钮。
 - TID 读取完成后通过 `on_tid` Signal 送到主线程，原地更新两个表格中对应 EPC 的 TID 列；未读到显示 `—`。
+
+```python
+def _create_tag_window(self) -> None:
+    self._tag_window = QWidget(self, Qt.Window)
+    self._tag_window.setWindowTitle("识别到的标签（唯一）")
+    self._tag_window.resize(900, 520)
+    ...
+    self.unique_table.itemSelectionChanged.connect(self._update_write_button)
+    self._tag_window.hide()
+
+
+def _show_tag_window(self) -> None:
+    self._tag_window.show()
+    self._tag_window.raise_()
+    self._tag_window.activateWindow()
+```
 
 ```python
 def _on_tag(self, epc: str, rssi: object) -> None:
@@ -1450,7 +1472,8 @@ def _on_write_result(self, result: dict) -> None:
 | `HANDSHAKE_RETRIES` | 3 | `reader.py` | 握手次数 |
 | `POLL_TIMEOUT` | 0.25s | `reader.py` | 轮询在途超时 |
 | `SERIAL_TIMEOUT` | 0.02s | `reader.py` | 串口读超时 |
-| `COMMAND_TIMEOUT` | 1.0s | `reader.py` | 写入相关命令等待 |
+| `COMMAND_TIMEOUT` | 1.0s | `reader.py` | 通用命令等待 |
+| `WRITE_COMMAND_TIMEOUT` | 0.5s | `reader.py` | Select / 写 EPC / 回读等待 |
 | `MAX_PARAM_LEN` | 256 | `protocol.py` | 解帧合法性上限 |
 
 ### 9.2 缓冲 / 上报
@@ -1540,10 +1563,11 @@ Uploader 线程
 ```text
 用户选中标签 + 输入合法新 EPC
   │
-  ├─ 界面实时校验（2~30 字节、偶数）
+  ├─ 界面实时校验（连续 HEX，4~60 字符、偶数、2~30 字节）
   └─ 点击“写入” → submit_epc_write(旧 EPC, 新 EPC)
 
 Reader 轮询循环
+  ├─ 进入 write mode：暂停轮询与 TID 读取
   ├─ 等待当前轮询响应结束 / 250ms 超时
   ├─ 取出写入任务，writing = True，通知界面禁用
   ├─ 0x0C Select(旧 EPC)
@@ -1626,7 +1650,7 @@ python verify\rfid_server_TID.py 8000
 21. **批量写入按表格顺序对应**：第 i 条 JSON 数据写入唯一标签表第 i 行；顺序由首次识别决定，不是物理位置。
 22. **批量报告仅在界面**：不保存文件；关闭窗口后报告不再保留。
 23. **批量中途新增标签不参与本次**：开始批量时固定卡列表，期间新识别的标签只进入表格，不写入。
-24. **批量写入失败会一直重试**：同一张卡每 1 秒重试，直到成功或用户点击“停止批量写入”/停止采集；不会自动跳到下一张。
+24. **批量写入失败会一直重试**：同一张卡每 0.5 秒重试，直到成功或用户点击“停止批量写入”/停止采集；不会自动跳到下一张。
 25. **重试可能永远不成功**：如果写入实际已生效但回读失败，旧 EPC 可能已不存在，重试会持续失败；此时应停止并人工核对。
 26. **用户终止时当前卡可能已写完**：点击“停止批量写入”会等待当前卡结果；当前卡成功则记成功，失败/未完成则记取消，剩余卡不写。
 
@@ -1651,6 +1675,7 @@ python verify\rfid_server_TID.py 8000
 | TID 缓存与读取 | `app/reader.py` | `get_tid`、`_queue_tid_read`、`_read_tid`、`_set_tid` |
 | TID 读组帧 | `app/protocol.py` | `build_read_tid` |
 | 写入任务提交 | `app/reader.py` | `submit_epc_write` |
+| 写入期间暂停轮询/TID | `app/reader.py` | `set_write_mode` |
 | 写入状态机 | `app/reader.py` | `_run_write_job` |
 | 写入命令封装 | `app/reader.py` | `_select_mask`、`_write_epc`、`_read_epc` |
 | 命令等待 | `app/reader.py` | `_command`、`_wait_response` |
@@ -1658,6 +1683,7 @@ python verify\rfid_server_TID.py 8000
 | 取批 / 上报 / 重试 | `app/uploader.py` | `Uploader.run`、`_post`、`_parse_response` |
 | 界面装配 | `app/ui/main_window.py` | `_on_start`、`_on_version`、`_stop`、`_on_write` |
 | 写入成功后替换 EPC 行 | `app/ui/main_window.py` | `_replace_epc_row` |
+| 独立标签窗口 | `app/ui/main_window.py` | `_create_tag_window`、`_show_tag_window` |
 | 批量导入 JSON | `app/ui/main_window.py` | `_on_batch_import`、`_load_batch_records` |
 | 批量写入调度 | `app/ui/main_window.py` | `_on_batch_write`、`_submit_next_batch`、`_handle_batch_result`、`_finish_batch` |
 | TID 界面更新 | `app/ui/main_window.py` | `_on_tag`、`_on_tid`、`_record_unique_tag` |
