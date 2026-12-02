@@ -41,6 +41,7 @@ DEFAULT_BAUD = 115200
 MAX_TAG_ROWS = 50
 MAX_LOG_LINES = 2000
 STATS_INTERVAL_MS = 500
+BATCH_RETRY_INTERVAL = 1.0
 
 
 class Bridge(QObject):
@@ -76,6 +77,8 @@ class MainWindow(QMainWindow):
         self._batch_current: tuple[str, bytes, int] | None = None
         self._batch_skipped_records = 0
         self._batch_untouched_cards = 0
+        self._batch_cancel_requested = False
+        self._batch_attempts: dict[int, int] = {}
 
         self._bridge = Bridge(self)
         self._bridge.tag.connect(self._on_tag)
@@ -266,6 +269,9 @@ class MainWindow(QMainWindow):
         batch_layout = QVBoxLayout(batch_group)
         self.batch_count_label = QLabel("当前识别到 0 张卡")
         batch_layout.addWidget(self.batch_count_label)
+        batch_hint = QLabel("写入失败会自动重试，直到成功或点击“停止批量写入”。")
+        batch_hint.setWordWrap(True)
+        batch_layout.addWidget(batch_hint)
 
         batch_file_row = QHBoxLayout()
         self.batch_import_btn = QPushButton("导入 JSON…")
@@ -372,6 +378,8 @@ class MainWindow(QMainWindow):
         self._batch_results = []
         self._batch_skipped_records = 0
         self._batch_untouched_cards = 0
+        self._batch_cancel_requested = False
+        self._batch_attempts = {}
         self._write_busy = False
         self.batch_file_label.setText("未导入 JSON")
         self.batch_progress.setText("")
@@ -390,13 +398,8 @@ class MainWindow(QMainWindow):
             return
         self._stopping = True
         if self._batch_active:
-            self._batch_active = False
-            self._batch_current = None
-            self._batch_queue = []
-            self._write_busy = False
-            self.batch_progress.setText("批量写入已停止")
-            self.batch_report.appendPlainText("批量写入已停止")
-            self._update_batch_controls()
+            self._batch_cancel_requested = True
+            self.batch_progress.setText("正在停止批量写入…")
         reader, uploader, buffer = self._reader, self._uploader, self._buffer
         self._reader = self._uploader = self._buffer = None
         if reader is not None:
@@ -409,6 +412,8 @@ class MainWindow(QMainWindow):
             uploader.join(timeout=8)
             if uploader.is_alive():
                 self._append_log("上传线程未在 8 秒内退出，程序退出时将被终止")
+        if self._batch_active:
+            self._finish_batch(cancelled=True)
         self._set_running(False)
         self.state_value.setText("空闲")
         self._append_log("采集已停止")
@@ -632,8 +637,15 @@ class MainWindow(QMainWindow):
             return
         count = self.unique_table.rowCount()
         ready = self._reader is not None and bool(self._reader.version)
-        busy = self._write_busy or self._batch_active
         self.batch_count_label.setText(f"当前识别到 {count} 张卡（按表格顺序对应数据）")
+        if self._batch_active:
+            self.batch_import_btn.setEnabled(False)
+            self.batch_start_btn.setEnabled(not self._batch_cancel_requested)
+            self.batch_start_btn.setText(
+                "停止中…" if self._batch_cancel_requested else "停止批量写入"
+            )
+            return
+        busy = self._write_busy
         self.batch_import_btn.setEnabled(self._running and not busy)
         self.batch_start_btn.setEnabled(
             self._running
@@ -642,10 +654,13 @@ class MainWindow(QMainWindow):
             and count > 0
             and bool(self._batch_records)
         )
-        self.batch_start_btn.setText("批量写入中…" if self._batch_active else "开始批量写入")
+        self.batch_start_btn.setText("开始批量写入")
 
     def _on_batch_write(self) -> None:
-        if self._batch_active or self._write_busy or self._reader is None:
+        if self._batch_active:
+            self._cancel_batch()
+            return
+        if self._write_busy or self._reader is None:
             return
         if not self._reader.version:
             self.batch_progress.setText("采集未就绪，请等待硬件版本读取成功")
@@ -672,6 +687,8 @@ class MainWindow(QMainWindow):
         self._batch_untouched_cards = max(0, len(cards) - total)
         self._batch_active = True
         self._batch_current = None
+        self._batch_cancel_requested = False
+        self._batch_attempts = {}
         self.batch_report.clear()
         self.batch_progress.setText(f"准备写入 {total} 张卡…")
         self._append_log(f"开始批量写入：{total} 张卡")
@@ -687,27 +704,58 @@ class MainWindow(QMainWindow):
             return
         old_epc, new_epc, seq = self._batch_queue.pop(0)
         self._batch_current = (old_epc, new_epc, seq)
+        self._submit_batch_item(old_epc, new_epc, seq)
+
+    def _submit_batch_item(self, old_epc: str, new_epc: bytes, seq: int) -> None:
+        if not self._batch_active:
+            return
+        attempts = self._batch_attempts.get(seq, 0) + 1
+        self._batch_attempts[seq] = attempts
         new_hex = new_epc.hex().upper()
         self.batch_progress.setText(
-            f"正在写入 {seq}/{self._batch_total}：{old_epc} → {new_hex}"
+            f"正在写入 {seq}/{self._batch_total}（第 {attempts} 次）："
+            f"{old_epc} → {new_hex}"
         )
         self._write_busy = True
         if self._reader is None or not self._reader.submit_epc_write(old_epc, new_epc):
-            self._batch_results.append(
-                {
-                    "seq": seq,
-                    "old": old_epc,
-                    "new": new_hex,
-                    "ok": False,
-                    "message": "任务未提交：采集未就绪或已有写入任务",
-                    "read_epc": None,
-                    "readbacks": [],
-                }
-            )
-            self.batch_report.appendPlainText(f"{seq}. {old_epc} → {new_hex}：未提交")
-            self._batch_current = None
             self._write_busy = False
-            QTimer.singleShot(0, self._submit_next_batch)
+            self._retry_batch_after_delay(seq, "任务未提交：采集未就绪或已有写入任务")
+
+    def _retry_batch_after_delay(self, seq: int, message: str) -> None:
+        if not self._batch_active:
+            return
+        if self._batch_cancel_requested:
+            self._finish_batch(cancelled=True)
+            return
+        self.batch_progress.setText(
+            f"{seq}/{self._batch_total} 第 {self._batch_attempts.get(seq, 1)} 次失败，"
+            f"{BATCH_RETRY_INTERVAL:.0f} 秒后重试：{message}"
+        )
+        self._update_batch_controls()
+        QTimer.singleShot(
+            int(BATCH_RETRY_INTERVAL * 1000), self._retry_current_batch
+        )
+
+    def _retry_current_batch(self) -> None:
+        if not self._batch_active:
+            return
+        if self._batch_cancel_requested:
+            self._finish_batch(cancelled=True)
+            return
+        current = self._batch_current
+        if current is None:
+            self._submit_next_batch()
+            return
+        self._submit_batch_item(*current)
+
+    def _cancel_batch(self) -> None:
+        if not self._batch_active or self._batch_cancel_requested:
+            return
+        self._batch_cancel_requested = True
+        self.batch_progress.setText("正在停止批量写入…")
+        self._update_batch_controls()
+        if not self._write_busy:
+            self._finish_batch(cancelled=True)
 
     def _handle_batch_result(self, result: dict) -> None:
         current = self._batch_current
@@ -715,33 +763,93 @@ class MainWindow(QMainWindow):
             return
         old_epc, new_epc, seq = current
         new_hex = new_epc.hex().upper()
-        self._batch_results.append(
-            {
-                "seq": seq,
-                "old": old_epc,
-                "new": new_hex,
-                "ok": result["ok"],
-                "message": result["message"],
-                "read_epc": result.get("read_epc"),
-                "readbacks": list(result.get("readbacks") or []),
-            }
-        )
-        if result["ok"]:
-            self._replace_epc_row(old_epc, new_hex)
-        status = "成功" if result["ok"] else "失败"
-        self.batch_report.appendPlainText(
-            f"{seq}. {old_epc} → {new_hex}：{status}，{result['message']}"
-        )
-        self._batch_current = None
+        attempts = self._batch_attempts.get(seq, 0)
         self._write_busy = False
-        self._update_batch_controls()
-        QTimer.singleShot(0, self._submit_next_batch)
+        if result["ok"]:
+            self._batch_results.append(
+                {
+                    "seq": seq,
+                    "old": old_epc,
+                    "new": new_hex,
+                    "ok": True,
+                    "cancelled": False,
+                    "attempts": attempts,
+                    "message": result["message"],
+                    "read_epc": result.get("read_epc"),
+                    "readbacks": list(result.get("readbacks") or []),
+                }
+            )
+            self._replace_epc_row(old_epc, new_hex)
+            self.batch_report.appendPlainText(
+                f"{seq}. {old_epc} → {new_hex}：成功（尝试 {attempts} 次）"
+            )
+            self._batch_current = None
+            if self._batch_cancel_requested:
+                self._finish_batch(cancelled=True)
+                return
+            self._update_batch_controls()
+            QTimer.singleShot(0, self._submit_next_batch)
+            return
 
-    def _finish_batch(self) -> None:
+        if self._batch_cancel_requested:
+            self._batch_results.append(
+                {
+                    "seq": seq,
+                    "old": old_epc,
+                    "new": new_hex,
+                    "ok": False,
+                    "cancelled": True,
+                    "attempts": attempts,
+                    "message": result["message"],
+                    "read_epc": result.get("read_epc"),
+                    "readbacks": list(result.get("readbacks") or []),
+                }
+            )
+            self.batch_report.appendPlainText(
+                f"{seq}. {old_epc} → {new_hex}：已取消"
+                f"（尝试 {attempts} 次，最后一次：{result['message']}）"
+            )
+            self._batch_current = None
+            self._finish_batch(cancelled=True)
+            return
+
+        if attempts <= 1:
+            self.batch_report.appendPlainText(
+                f"{seq}. {old_epc} → {new_hex}：首次失败，自动重试"
+                f"（{result['message']}）"
+            )
+        self._retry_batch_after_delay(seq, result["message"])
+
+    def _finish_batch(self, cancelled: bool = False) -> None:
+        if cancelled and self._batch_current is not None:
+            old_epc, new_epc, seq = self._batch_current
+            attempts = self._batch_attempts.get(seq, 0)
+            self._batch_results.append(
+                {
+                    "seq": seq,
+                    "old": old_epc,
+                    "new": new_epc.hex().upper(),
+                    "ok": False,
+                    "cancelled": True,
+                    "attempts": attempts,
+                    "message": "用户终止",
+                    "read_epc": None,
+                    "readbacks": [],
+                }
+            )
+            self.batch_report.appendPlainText(
+                f"{seq}. {old_epc} → {new_epc.hex().upper()}：已取消"
+                f"（尝试 {attempts} 次）"
+            )
+            self._batch_current = None
+
         success = sum(1 for item in self._batch_results if item["ok"])
-        failed = len(self._batch_results) - success
+        cancelled_count = sum(
+            1 for item in self._batch_results if item.get("cancelled")
+        )
+        unprocessed = len(self._batch_queue)
         lines = [
-            f"批量写入完成：成功 {success}，失败 {failed}，共 {len(self._batch_results)} 张"
+            f"批量写入完成：成功 {success}，取消 {cancelled_count}，未写入 {unprocessed}"
         ]
         if self._batch_skipped_records:
             lines.append(f"数据条数多于卡数，忽略后 {self._batch_skipped_records} 条数据")
@@ -751,8 +859,12 @@ class MainWindow(QMainWindow):
             lines.append(f"数据文件：{Path(self._batch_path).name}")
         self.batch_report.appendPlainText("")
         self.batch_report.appendPlainText("\n".join(lines))
-        self.batch_progress.setText(f"批量写入完成：成功 {success}，失败 {failed}")
-        self._append_log(f"批量写入完成：成功 {success}，失败 {failed}")
+        self.batch_progress.setText(
+            f"批量写入完成：成功 {success}，取消 {cancelled_count}，未写入 {unprocessed}"
+        )
+        self._append_log(
+            f"批量写入完成：成功 {success}，取消 {cancelled_count}，未写入 {unprocessed}"
+        )
         self._batch_active = False
         self._batch_current = None
         self._batch_queue = []
@@ -760,6 +872,8 @@ class MainWindow(QMainWindow):
         self._batch_path = ""
         self._batch_skipped_records = 0
         self._batch_untouched_cards = 0
+        self._batch_cancel_requested = False
+        self._batch_attempts = {}
         self._write_busy = False
         self.batch_file_label.setText("未导入 JSON")
         self.unique_table.setEnabled(self._running)

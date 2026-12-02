@@ -1128,14 +1128,36 @@ def _on_write_result(self, result: dict) -> None:
     ...
 ```
 
-`_handle_batch_result` 记录逐条结果、成功后替换表格 EPC，然后提交下一张；全部结束后 `_finish_batch` 输出：
+`_handle_batch_result` 记录逐条结果：成功则替换表格 EPC 并提交下一张；失败则**每 1 秒重试同一张**，直到成功或用户终止；全部结束后 `_finish_batch` 输出：
 
 ```text
-批量写入完成：成功 X，失败 Y，共 N 张
+批量写入完成：成功 X，取消 Y，未写入 Z
 数据条数多于卡数，忽略后 Z 条数据
 卡数多于数据条数，后 U 张卡未写入
 数据文件：xxx.json
 ```
+
+重试调度：
+
+```python
+def _retry_batch_after_delay(self, seq: int, message: str) -> None:
+    if not self._batch_active:
+        return
+    if self._batch_cancel_requested:
+        self._finish_batch(cancelled=True)
+        return
+    self.batch_progress.setText(
+        f"{seq}/{self._batch_total} 第 {self._batch_attempts.get(seq, 1)} 次失败，"
+        f"{BATCH_RETRY_INTERVAL:.0f} 秒后重试：{message}"
+    )
+    QTimer.singleShot(int(BATCH_RETRY_INTERVAL * 1000), self._retry_current_batch)
+```
+
+用户终止：
+
+- 批量期间“开始批量写入”按钮变为 **“停止批量写入”**；点击后等待当前卡写完即停止，剩余卡不写。
+- 停止采集（“停止”按钮）也会终止批量写入。
+- 当前卡记为“已取消（尝试 N 次）”，队列中剩余卡计入“未写入”。
 
 规则：
 
@@ -1143,10 +1165,11 @@ def _on_write_result(self, result: dict) -> None:
 |---|---|
 | 对应关系 | 第 i 条数据 → 表格第 i 行（首次识别顺序） |
 | 数量不一致 | 按 `min(卡数, 数据条数)` 写入，差异写入报告 |
-| 单张失败 | 继续下一张，最后统一报告 |
+| 单张失败 | 同一张卡每 1 秒自动重试，不跳到下一张 |
+| 用户终止 | 当前卡完成后停止；剩余卡不写，报告注明取消/未写入 |
 | 批次快照 | 开始时固定卡列表；期间新标签不参与本次 |
 | 成功后 | 表格行 EPC 替换为新值，TID 列不变 |
-| 报告 | 仅界面显示，不落盘 |
+| 报告 | 仅界面显示，不落盘；逐条含尝试次数 |
 
 ---
 
@@ -1603,7 +1626,9 @@ python verify\rfid_server_TID.py 8000
 21. **批量写入按表格顺序对应**：第 i 条 JSON 数据写入唯一标签表第 i 行；顺序由首次识别决定，不是物理位置。
 22. **批量报告仅在界面**：不保存文件；关闭窗口后报告不再保留。
 23. **批量中途新增标签不参与本次**：开始批量时固定卡列表，期间新识别的标签只进入表格，不写入。
-24. **批量写入失败会继续**：单张失败不中断，后续卡仍按原顺序写入；需要根据报告人工补写失败项。
+24. **批量写入失败会一直重试**：同一张卡每 1 秒重试，直到成功或用户点击“停止批量写入”/停止采集；不会自动跳到下一张。
+25. **重试可能永远不成功**：如果写入实际已生效但回读失败，旧 EPC 可能已不存在，重试会持续失败；此时应停止并人工核对。
+26. **用户终止时当前卡可能已写完**：点击“停止批量写入”会等待当前卡结果；当前卡成功则记成功，失败/未完成则记取消，剩余卡不写。
 
 ---
 
