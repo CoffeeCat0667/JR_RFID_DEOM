@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import serial.tools.list_ports
@@ -10,6 +12,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QComboBox,
+    QFileDialog,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -64,6 +67,15 @@ class MainWindow(QMainWindow):
         self._stopping = False
         self._running = False
         self._write_busy = False
+        self._batch_records: list[bytes] = []
+        self._batch_path = ""
+        self._batch_queue: list[tuple[str, bytes, int]] = []
+        self._batch_total = 0
+        self._batch_results: list[dict] = []
+        self._batch_active = False
+        self._batch_current: tuple[str, bytes, int] | None = None
+        self._batch_skipped_records = 0
+        self._batch_untouched_cards = 0
 
         self._bridge = Bridge(self)
         self._bridge.tag.connect(self._on_tag)
@@ -250,7 +262,37 @@ class MainWindow(QMainWindow):
         result_layout.addWidget(self.write_result)
         layout.addWidget(result_group)
 
+        batch_group = QGroupBox("批量写入")
+        batch_layout = QVBoxLayout(batch_group)
+        self.batch_count_label = QLabel("当前识别到 0 张卡")
+        batch_layout.addWidget(self.batch_count_label)
+
+        batch_file_row = QHBoxLayout()
+        self.batch_import_btn = QPushButton("导入 JSON…")
+        self.batch_import_btn.clicked.connect(self._on_batch_import)
+        batch_file_row.addWidget(self.batch_import_btn)
+        self.batch_file_label = QLabel("未导入 JSON")
+        self.batch_file_label.setWordWrap(True)
+        batch_file_row.addWidget(self.batch_file_label, 1)
+        batch_layout.addLayout(batch_file_row)
+
+        self.batch_start_btn = QPushButton("开始批量写入")
+        self.batch_start_btn.setEnabled(False)
+        self.batch_start_btn.clicked.connect(self._on_batch_write)
+        batch_layout.addWidget(self.batch_start_btn)
+
+        self.batch_progress = QLabel("")
+        self.batch_progress.setWordWrap(True)
+        batch_layout.addWidget(self.batch_progress)
+
+        self.batch_report = QPlainTextEdit()
+        self.batch_report.setReadOnly(True)
+        self.batch_report.setMaximumHeight(140)
+        batch_layout.addWidget(self.batch_report)
+        layout.addWidget(batch_group)
+
         self._update_write_button()
+        self._update_batch_controls()
         return root
 
     def _apply_config(self) -> None:
@@ -322,6 +364,19 @@ class MainWindow(QMainWindow):
         self.tag_table.setRowCount(0)
         self.unique_table.setRowCount(0)
         self.write_result.clear()
+        self._batch_active = False
+        self._batch_current = None
+        self._batch_queue = []
+        self._batch_records = []
+        self._batch_path = ""
+        self._batch_results = []
+        self._batch_skipped_records = 0
+        self._batch_untouched_cards = 0
+        self._write_busy = False
+        self.batch_file_label.setText("未导入 JSON")
+        self.batch_progress.setText("")
+        self.batch_report.clear()
+        self._update_batch_controls()
         self._set_running(True)
         self.state_value.setText("读取硬件版本…")
         self._append_log(f"打开串口 {port} @ {baud}，读取硬件版本…")
@@ -334,6 +389,14 @@ class MainWindow(QMainWindow):
         if self._stopping:
             return
         self._stopping = True
+        if self._batch_active:
+            self._batch_active = False
+            self._batch_current = None
+            self._batch_queue = []
+            self._write_busy = False
+            self.batch_progress.setText("批量写入已停止")
+            self.batch_report.appendPlainText("批量写入已停止")
+            self._update_batch_controls()
         reader, uploader, buffer = self._reader, self._uploader, self._buffer
         self._reader = self._uploader = self._buffer = None
         if reader is not None:
@@ -368,11 +431,13 @@ class MainWindow(QMainWindow):
         if not running:
             self._write_busy = False
         self._update_write_button()
+        self._update_batch_controls()
 
     def _on_version(self, version: str) -> None:
         self.version_value.setText(version or "—")
         self.state_value.setText("采集中")
         self._append_log(f"硬件版本：{version}")
+        self._update_batch_controls()
         if self._uploader is not None or self._buffer is None:
             return
         self._uploader = Uploader(
@@ -416,6 +481,7 @@ class MainWindow(QMainWindow):
                 self.unique_table.item(row, 3).setText(stamp)
                 if self._is_selected_row(row):
                     self._update_write_button()
+                self._update_batch_controls()
                 return
         row = self.unique_table.rowCount()
         self.unique_table.insertRow(row)
@@ -423,6 +489,7 @@ class MainWindow(QMainWindow):
         self.unique_table.setItem(row, 1, QTableWidgetItem(tid or "—"))
         self.unique_table.setItem(row, 2, QTableWidgetItem(rssi_text))
         self.unique_table.setItem(row, 3, QTableWidgetItem(stamp))
+        self._update_batch_controls()
 
     def _is_selected_row(self, row: int) -> bool:
         return any(index.row() == row for index in self.unique_table.selectedIndexes())
@@ -452,17 +519,21 @@ class MainWindow(QMainWindow):
                     f"输入合法：{len(data)} 字节，写入后 EPC 将变为 {data.hex().upper()}"
                 )
                 ok = True
-        self.write_btn.setEnabled(ok and self._running and not self._write_busy)
+        self.write_btn.setEnabled(
+            ok and self._running and not self._write_busy and not self._batch_active
+        )
 
     def _on_write_state(self, running: bool) -> None:
         self._write_busy = running
-        self.unique_table.setEnabled(self._running and not running)
-        self.write_epc_edit.setEnabled(self._running and not running)
+        busy = running or self._batch_active
+        self.unique_table.setEnabled(self._running and not busy)
+        self.write_epc_edit.setEnabled(self._running and not busy)
         self._update_write_button()
+        self._update_batch_controls()
 
     def _on_write(self) -> None:
         epc = self._selected_epc()
-        if epc is None or self._reader is None or self._write_busy:
+        if epc is None or self._reader is None or self._write_busy or self._batch_active:
             return
         try:
             data = protocol.prepare_epc_write(self.write_epc_edit.text())
@@ -487,6 +558,9 @@ class MainWindow(QMainWindow):
                 return
 
     def _on_write_result(self, result: dict) -> None:
+        if self._batch_active:
+            self._handle_batch_result(result)
+            return
         self._write_busy = False
         lines = [
             f"结果：{'成功' if result['ok'] else '失败'}",
@@ -502,6 +576,195 @@ class MainWindow(QMainWindow):
         if result["ok"]:
             self._replace_epc_row(result["epc"], result["new_epc"])
         self._append_log(f"写入{'成功' if result['ok'] else '失败'}：{result['message']}")
+        self._update_write_button()
+        self._update_batch_controls()
+
+    @staticmethod
+    def _load_batch_records(path: str) -> list[bytes]:
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            raise ValueError(f"JSON 读取失败：{exc}") from exc
+        if not isinstance(data, list) or not data:
+            raise ValueError("JSON 必须是字符串数组，且不能为空")
+        records: list[bytes] = []
+        for index, item in enumerate(data, 1):
+            if not isinstance(item, str):
+                raise ValueError(f"第 {index} 条不是字符串")
+            compact = "".join(item.split())
+            if not compact:
+                raise ValueError(f"第 {index} 条为空")
+            spaced = " ".join(compact[i : i + 2] for i in range(0, len(compact), 2))
+            try:
+                records.append(protocol.prepare_epc_write(spaced))
+            except ValueError as exc:
+                raise ValueError(f"第 {index} 条无效：{exc}") from exc
+        return records
+
+    def _on_batch_import(self) -> None:
+        if self._batch_active or self._write_busy:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入写入数据", "", "JSON 文件 (*.json);;所有文件 (*)"
+        )
+        if not path:
+            return
+        try:
+            records = self._load_batch_records(path)
+        except ValueError as exc:
+            self._batch_records = []
+            self._batch_path = ""
+            self.batch_file_label.setText("未导入 JSON")
+            self.batch_progress.setText("")
+            self.batch_report.setPlainText(f"导入失败：{exc}")
+            self._update_batch_controls()
+            return
+        self._batch_records = records
+        self._batch_path = path
+        self.batch_file_label.setText(f"{Path(path).name}（{len(records)} 条）")
+        self.batch_progress.setText(f"已导入 {len(records)} 条数据，等待开始")
+        self.batch_report.clear()
+        self._update_batch_controls()
+        self._append_log(f"批量写入：已导入 {Path(path).name}，{len(records)} 条")
+
+    def _update_batch_controls(self) -> None:
+        if not hasattr(self, "batch_start_btn"):
+            return
+        count = self.unique_table.rowCount()
+        ready = self._reader is not None and bool(self._reader.version)
+        busy = self._write_busy or self._batch_active
+        self.batch_count_label.setText(f"当前识别到 {count} 张卡（按表格顺序对应数据）")
+        self.batch_import_btn.setEnabled(self._running and not busy)
+        self.batch_start_btn.setEnabled(
+            self._running
+            and ready
+            and not busy
+            and count > 0
+            and bool(self._batch_records)
+        )
+        self.batch_start_btn.setText("批量写入中…" if self._batch_active else "开始批量写入")
+
+    def _on_batch_write(self) -> None:
+        if self._batch_active or self._write_busy or self._reader is None:
+            return
+        if not self._reader.version:
+            self.batch_progress.setText("采集未就绪，请等待硬件版本读取成功")
+            return
+        if not self._batch_records:
+            self.batch_progress.setText("请先导入 JSON 数据")
+            return
+        cards = []
+        for row in range(self.unique_table.rowCount()):
+            item = self.unique_table.item(row, 0)
+            if item is not None and item.text():
+                cards.append(item.text())
+        if not cards:
+            self.batch_progress.setText("当前没有识别到标签")
+            return
+        total = min(len(cards), len(self._batch_records))
+        self._batch_total = total
+        self._batch_results = []
+        self._batch_queue = [
+            (cards[index], self._batch_records[index], index + 1)
+            for index in range(total)
+        ]
+        self._batch_skipped_records = max(0, len(self._batch_records) - total)
+        self._batch_untouched_cards = max(0, len(cards) - total)
+        self._batch_active = True
+        self._batch_current = None
+        self.batch_report.clear()
+        self.batch_progress.setText(f"准备写入 {total} 张卡…")
+        self._append_log(f"开始批量写入：{total} 张卡")
+        self._update_batch_controls()
+        self._update_write_button()
+        self._submit_next_batch()
+
+    def _submit_next_batch(self) -> None:
+        if not self._batch_active:
+            return
+        if not self._batch_queue:
+            self._finish_batch()
+            return
+        old_epc, new_epc, seq = self._batch_queue.pop(0)
+        self._batch_current = (old_epc, new_epc, seq)
+        new_hex = new_epc.hex().upper()
+        self.batch_progress.setText(
+            f"正在写入 {seq}/{self._batch_total}：{old_epc} → {new_hex}"
+        )
+        self._write_busy = True
+        if self._reader is None or not self._reader.submit_epc_write(old_epc, new_epc):
+            self._batch_results.append(
+                {
+                    "seq": seq,
+                    "old": old_epc,
+                    "new": new_hex,
+                    "ok": False,
+                    "message": "任务未提交：采集未就绪或已有写入任务",
+                    "read_epc": None,
+                    "readbacks": [],
+                }
+            )
+            self.batch_report.appendPlainText(f"{seq}. {old_epc} → {new_hex}：未提交")
+            self._batch_current = None
+            self._write_busy = False
+            QTimer.singleShot(0, self._submit_next_batch)
+
+    def _handle_batch_result(self, result: dict) -> None:
+        current = self._batch_current
+        if current is None:
+            return
+        old_epc, new_epc, seq = current
+        new_hex = new_epc.hex().upper()
+        self._batch_results.append(
+            {
+                "seq": seq,
+                "old": old_epc,
+                "new": new_hex,
+                "ok": result["ok"],
+                "message": result["message"],
+                "read_epc": result.get("read_epc"),
+                "readbacks": list(result.get("readbacks") or []),
+            }
+        )
+        if result["ok"]:
+            self._replace_epc_row(old_epc, new_hex)
+        status = "成功" if result["ok"] else "失败"
+        self.batch_report.appendPlainText(
+            f"{seq}. {old_epc} → {new_hex}：{status}，{result['message']}"
+        )
+        self._batch_current = None
+        self._write_busy = False
+        self._update_batch_controls()
+        QTimer.singleShot(0, self._submit_next_batch)
+
+    def _finish_batch(self) -> None:
+        success = sum(1 for item in self._batch_results if item["ok"])
+        failed = len(self._batch_results) - success
+        lines = [
+            f"批量写入完成：成功 {success}，失败 {failed}，共 {len(self._batch_results)} 张"
+        ]
+        if self._batch_skipped_records:
+            lines.append(f"数据条数多于卡数，忽略后 {self._batch_skipped_records} 条数据")
+        if self._batch_untouched_cards:
+            lines.append(f"卡数多于数据条数，后 {self._batch_untouched_cards} 张卡未写入")
+        if self._batch_path:
+            lines.append(f"数据文件：{Path(self._batch_path).name}")
+        self.batch_report.appendPlainText("")
+        self.batch_report.appendPlainText("\n".join(lines))
+        self.batch_progress.setText(f"批量写入完成：成功 {success}，失败 {failed}")
+        self._append_log(f"批量写入完成：成功 {success}，失败 {failed}")
+        self._batch_active = False
+        self._batch_current = None
+        self._batch_queue = []
+        self._batch_records = []
+        self._batch_path = ""
+        self._batch_skipped_records = 0
+        self._batch_untouched_cards = 0
+        self._write_busy = False
+        self.batch_file_label.setText("未导入 JSON")
+        self.unique_table.setEnabled(self._running)
+        self.write_epc_edit.setEnabled(self._running)
+        self._update_batch_controls()
         self._update_write_button()
 
     def _on_handshake_failed(self, message: str) -> None:

@@ -1071,6 +1071,83 @@ def _wait_response(self, command: int) -> protocol.Frame | None:
 - 采集页“最近标签”与缓冲区中已存在的旧 EPC 不做历史回改；轮询到新 EPC 后会作为新标签出现。
 - 如果旧 EPC 已经上报过，MES 侧会先后看到旧 EPC 与新 EPC，需要业务侧自行处理。
 
+### 6.10 批量写入
+
+写入页在单张写入下方新增“批量写入”区域：
+
+- **当前识别到 N 张卡**：取唯一标签表行数，随采集实时更新。
+- **导入 JSON…**：读取字符串数组，每个元素是新 EPC；支持紧凑 HEX 或空格分隔。
+- **开始批量写入**：按表格顺序，把第 i 条数据写入第 i 行标签。
+
+```python
+@staticmethod
+def _load_batch_records(path: str) -> list[bytes]:
+    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    if not isinstance(data, list) or not data:
+        raise ValueError("JSON 必须是字符串数组，且不能为空")
+    records: list[bytes] = []
+    for index, item in enumerate(data, 1):
+        if not isinstance(item, str):
+            raise ValueError(f"第 {index} 条不是字符串")
+        compact = "".join(item.split())
+        spaced = " ".join(compact[i : i + 2] for i in range(0, len(compact), 2))
+        records.append(protocol.prepare_epc_write(spaced))
+    return records
+```
+
+批量调度：
+
+```python
+def _on_batch_write(self) -> None:
+    cards = [self.unique_table.item(row, 0).text()
+             for row in range(self.unique_table.rowCount())]
+    total = min(len(cards), len(self._batch_records))
+    self._batch_queue = [
+        (cards[i], self._batch_records[i], i + 1) for i in range(total)
+    ]
+    self._batch_active = True
+    self._submit_next_batch()
+
+
+def _submit_next_batch(self) -> None:
+    if not self._batch_queue:
+        self._finish_batch()
+        return
+    old_epc, new_epc, seq = self._batch_queue.pop(0)
+    self._batch_current = (old_epc, new_epc, seq)
+    self._reader.submit_epc_write(old_epc, new_epc)
+```
+
+每张卡的写入结果由 `_on_write_result` 分流：
+
+```python
+def _on_write_result(self, result: dict) -> None:
+    if self._batch_active:
+        self._handle_batch_result(result)
+        return
+    ...
+```
+
+`_handle_batch_result` 记录逐条结果、成功后替换表格 EPC，然后提交下一张；全部结束后 `_finish_batch` 输出：
+
+```text
+批量写入完成：成功 X，失败 Y，共 N 张
+数据条数多于卡数，忽略后 Z 条数据
+卡数多于数据条数，后 U 张卡未写入
+数据文件：xxx.json
+```
+
+规则：
+
+| 项 | 行为 |
+|---|---|
+| 对应关系 | 第 i 条数据 → 表格第 i 行（首次识别顺序） |
+| 数量不一致 | 按 `min(卡数, 数据条数)` 写入，差异写入报告 |
+| 单张失败 | 继续下一张，最后统一报告 |
+| 批次快照 | 开始时固定卡列表；期间新标签不参与本次 |
+| 成功后 | 表格行 EPC 替换为新值，TID 列不变 |
+| 报告 | 仅界面显示，不落盘 |
+
 ---
 
 ## 7. 界面装配与线程模型
@@ -1523,6 +1600,10 @@ python verify\rfid_server_TID.py 8000
 18. **TID 读取失败会自动重试**：每 3 秒重试一次，单次最多等 0.3 秒；远距离反复失败时仍会周期性占用少量轮询时间，拿近后会自动补读成功。
 19. **TID 长度按实际返回**：依次尝试 8/6/4/2 word，不补齐；超过 8 word（16 字节）的 TID 会被截断为 16 字节。
 20. **TID 读取距离小于 EPC 盘存距离**：TID 读取需要标签接收并执行 Read 命令，远距离读不到 TID 属正常现象；EPC 仍可正常采集与上报。
+21. **批量写入按表格顺序对应**：第 i 条 JSON 数据写入唯一标签表第 i 行；顺序由首次识别决定，不是物理位置。
+22. **批量报告仅在界面**：不保存文件；关闭窗口后报告不再保留。
+23. **批量中途新增标签不参与本次**：开始批量时固定卡列表，期间新识别的标签只进入表格，不写入。
+24. **批量写入失败会继续**：单张失败不中断，后续卡仍按原顺序写入；需要根据报告人工补写失败项。
 
 ---
 
@@ -1552,6 +1633,8 @@ python verify\rfid_server_TID.py 8000
 | 取批 / 上报 / 重试 | `app/uploader.py` | `Uploader.run`、`_post`、`_parse_response` |
 | 界面装配 | `app/ui/main_window.py` | `_on_start`、`_on_version`、`_stop`、`_on_write` |
 | 写入成功后替换 EPC 行 | `app/ui/main_window.py` | `_replace_epc_row` |
+| 批量导入 JSON | `app/ui/main_window.py` | `_on_batch_import`、`_load_batch_records` |
+| 批量写入调度 | `app/ui/main_window.py` | `_on_batch_write`、`_submit_next_batch`、`_handle_batch_result`、`_finish_batch` |
 | TID 界面更新 | `app/ui/main_window.py` | `_on_tag`、`_on_tid`、`_record_unique_tag` |
 | 配置 / 日志 | `app/config.py` | `load_config`、`save_config`、`setup_logging` |
 | 本地验证服务器 | `verify/rfid_server.py` | `Handler.do_POST`（仅 EPC 字符串数组） |
