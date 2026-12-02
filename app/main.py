@@ -9,7 +9,8 @@ from app.ui.main_window import MainWindow
 def main() -> None:
     config.setup_logging()
     app = QApplication(sys.argv)
-    app.setApplicationName("RFID EPC 采集上传工具")
+    app.setApplicationName(f"RFID EPC 采集上传工具 {config.APP_VERSION}")
+    app.setApplicationVersion(config.APP_VERSION)
     window = MainWindow()
     window.show()
     sys.exit(app.exec())

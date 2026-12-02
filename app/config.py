@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 APP_NAME = "JRRFID"
+APP_VERSION = "V2.1"
 BASE_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / APP_NAME
 CONFIG_PATH = BASE_DIR / "config.json"
 LOG_DIR = BASE_DIR / "logs"

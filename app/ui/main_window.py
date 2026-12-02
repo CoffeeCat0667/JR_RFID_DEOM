@@ -57,7 +57,7 @@ class Bridge(QObject):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("RFID EPC 采集上传工具")
+        self.setWindowTitle(f"RFID EPC 采集上传工具 {config.APP_VERSION}")
         self.resize(940, 780)
 
         self._config = config.load_config()

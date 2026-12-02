@@ -4,6 +4,7 @@ __pycache__/
 build/
 dist/
 RFID_EPC_Uploader.spec
+RFID_EPC_Uploader_V2.1.spec
 .venv/
 venv/
 *.log

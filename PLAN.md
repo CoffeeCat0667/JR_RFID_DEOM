@@ -1,6 +1,6 @@
 # PLAN.md
 
-- 状态：基础版本（v1）与“写入页”已实现并打包；2026-11-16 修订：写入页改为写标签 User 区数据（EPC 保持不变），HTTP 上报按 `docs/RFID检测板对接协议.md` 适配。2026-11-26 修订：回退 User 区读写，写入页改为写 EPC 区，HTTP 恢复 EPC 字符串数组（见 §3C）。2026-11-27 修订：采集时额外读取 TID 并在界面显示，HTTP 上报保持不变（见 §3D）。2026-12-02 新增：写入页批量写卡与 JSON 导入（见 §3E）。
+- 状态：基础版本（v1）与“写入页”已实现并打包；2026-11-16 修订：写入页改为写标签 User 区数据（EPC 保持不变），HTTP 上报按 `docs/RFID检测板对接协议.md` 适配。2026-11-26 修订：回退 User 区读写，写入页改为写 EPC 区，HTTP 恢复 EPC 字符串数组（见 §3C）。2026-11-27 修订：采集时额外读取 TID 并在界面显示，HTTP 上报保持不变（见 §3D）。2026-12-02 新增：写入页批量写卡与 JSON 导入（见 §3E）；同日发布 **V2.1**。
 - 最后更新：2026-11-16
 - 开发规范：见 `AGENTS.md`（最高优先级，未授权功能一律不做）。
 
@@ -10,7 +10,7 @@
 
 - 目标：Windows 上采集 E310 系列读写器的标签 EPC，按批 POST 到 HTTP 地址；本次新增“写入标签 User 区数据”页面。
 - 技术栈：Python 3.14 + PySide6 + pyserial + PyInstaller。
-- 部署：单文件 `dist\RFID_EPC_Uploader.exe`，目标机零运行时依赖。
+- 部署：单文件 `dist\RFID_EPC_Uploader_V2.1.exe`，目标机零运行时依赖。
 
 ---
 
@@ -467,7 +467,7 @@ TID 为 12 字节（96 bit）时，8 word 返回 `0xA3`，随后 6 word 成功�
 
 ## 4. 部署与文档
 
-- 实现完成后重新运行 `build.bat`，覆盖 `dist\RFID_EPC_Uploader.exe`。
+- 实现完成后重新运行 `build.bat`，覆盖 `dist\RFID_EPC_Uploader_V2.1.exe`。
 - README 补充：写入页改为 EPC 区写入（2~30 字节偶数、PC 自动计算、CRC 由标签更新）、HTTP EPC 字符串数组、请求头、`ok` 判定、重试与 2 秒聚合。
 - 版本仍为单文件 exe，无新增第三方依赖。
 

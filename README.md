@@ -18,7 +18,7 @@
 
 ## 部署（目标电脑）
 
-1. 把 `dist\RFID_EPC_Uploader.exe` 拷贝到任意目录，双击运行。
+1. 把 `dist\RFID_EPC_Uploader_V2.1.exe` 拷贝到任意目录，双击运行。
 2. 目标电脑无需安装 Python、pyserial 或任何运行时；串口驱动按设备厂商要求安装。
 3. 首次运行若被 SmartScreen 拦截，选择“更多信息 → 仍要运行”。
 
@@ -29,7 +29,7 @@ python -m pip install -r requirements.txt
 python -m app.main
 ```
 
-打包（产物 `dist\RFID_EPC_Uploader.exe`）：
+打包（产物 `dist\RFID_EPC_Uploader_V2.1.exe`）：
 
 ```bat
 build.bat
