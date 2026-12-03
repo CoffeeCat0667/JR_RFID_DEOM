@@ -132,7 +132,37 @@ python verify\rfid_server_TID.py 8000
 
 它同时接受 `["EPC1", "EPC2"]` 和 `[{"epc": "...", "tid": "..."}]`，页面上增加 TID 列；当前工具只上报 EPC 数组，因此 TID 列会显示 `—`。
 
-## 日志与配置
+## 多设备参数设定（SetConfig.py）
+
+`SetConfig.py` 用于给一台或多台 E310 反复写入 2026-12-03 调优后的参数：
+
+| 参数 | 值 |
+|---|---|
+| Region | EU（`0x03`） |
+| Channel | 14（867.900 MHz） |
+| 自动跳频 | 关闭 |
+| 发射功率 | 33 dBm |
+| Query | `0x9028`（DR=64/3、S0、Target A、Q=5） |
+| Mixer / IF | `0x00 / 0x00` |
+| 解调阈值 | `0x0700` |
+
+```bat
+:: 单台
+python SetConfig.py --port COM11 --baud 921600
+
+:: 多台（逗号分隔或重复 --port）
+python SetConfig.py --port COM11,COM12 --baud 921600
+python SetConfig.py --port COM11 --port COM12 --baud 921600
+
+:: 所有检测到的串口（只应对 E310 设备使用）
+python SetConfig.py --all --baud 921600
+
+:: 设置后顺便轮询 30 次检查标签
+python SetConfig.py --port COM11 --baud 921600 --measure 30
+```
+
+脚本会逐项回读信道、功率、Query、解调参数并校验；多设备时单个失败不影响后续设备，最后输出成功/失败汇总。
+
 
 - 日志：`%LOCALAPPDATA%\JRRFID\logs\app-YYYYMMDD.log`
 - 配置：`%LOCALAPPDATA%\JRRFID\config.json`（上次的串口、波特率、目标地址、设备 ID）
